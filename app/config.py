@@ -16,6 +16,8 @@ class Settings(BaseSettings):
     yt_dlp_cookies_file: str | None = None
     audio_transcription_enabled: bool = True
     youtube_audio_download_enabled: bool = False
+    youtube_audio_wait_min_seconds: float = 30.0
+    youtube_audio_wait_max_seconds: float = 40.0
     audio_transcription_max_duration_seconds: int = 1800
     audio_upload_dir: str = "uploads/transcripts"
     audio_upload_max_megabytes: int = 500

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import random
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -464,10 +465,12 @@ def _process_youtube_playlist_job(
     job_id: str,
     youtube_client: YouTubeCaptionClient | None,
     youtube_playlist_client: YouTubePlaylistClient | None,
+    transcriber: FasterWhisperTranscriber | None = None,
 ) -> None:
     if youtube_client is None:
         youtube_client = YouTubeCaptionClient(_youtube_languages())
     youtube_playlist_client = youtube_playlist_client or YouTubePlaylistClient()
+    transcriber = transcriber or FasterWhisperTranscriber()
 
     job = db.get(ScrapeJob, job_id)
     playlist_id = youtube_playlist_id_from_path(job.normalized_path)
@@ -522,9 +525,54 @@ def _process_youtube_playlist_job(
                 video.scrape_error = None
                 add_event(db, job, f"Processed {playlist_video.title}")
             except YouTubeCaptionUnavailable as exc:
-                video.scrape_status = "no_transcript"
-                video.scrape_error = f"YouTube captions unavailable: {exc}"
                 add_event(db, job, f"No captions for {playlist_video.title}", "warning")
+                if (
+                    settings.audio_transcription_enabled
+                    and settings.youtube_audio_download_enabled
+                ):
+                    try:
+                        job.current_step = f"Generating audio transcript for {playlist_video.title}"
+                        db.commit()
+                        generated = transcriber.transcribe_video(playlist_video.full_url)
+                        _replace_transcript(
+                            db,
+                            video,
+                            generated.plain_text,
+                            generated.segments,
+                            source="whisper_generated",
+                            language_code=generated.language_code,
+                        )
+                        video.scrape_status = "completed"
+                        video.scrape_error = None
+                        add_event(
+                            db,
+                            job,
+                            f"Generated audio transcript for {playlist_video.title}",
+                        )
+                    except Exception as audio_exc:
+                        video.scrape_status = "no_transcript"
+                        video.scrape_error = (
+                            "YouTube captions unavailable and audio fallback failed: "
+                            f"{audio_exc}"
+                        )
+                        add_event(
+                            db,
+                            job,
+                            f"Audio fallback failed for {playlist_video.title}: {audio_exc}",
+                            "warning",
+                        )
+                else:
+                    video.scrape_status = "no_transcript"
+                    video.scrape_error = (
+                        f"YouTube captions unavailable: {exc}. "
+                        "Audio fallback is disabled on this server."
+                    )
+                    add_event(
+                        db,
+                        job,
+                        "Audio fallback skipped because YOUTUBE_AUDIO_DOWNLOAD_ENABLED=false",
+                        "warning",
+                    )
             job.processed_videos += 1
         except Exception as exc:
             logger.exception(
@@ -554,8 +602,27 @@ def _process_youtube_playlist_job(
         )
         job.current_step = f"Processed {attempted} of {job.total_videos} videos"
         db.commit()
-        if settings.request_delay_seconds and index < len(playlist.videos):
-            time.sleep(settings.request_delay_seconds)
+        if index < len(playlist.videos):
+            if (
+                settings.audio_transcription_enabled
+                and settings.youtube_audio_download_enabled
+            ):
+                wait_min = min(
+                    settings.youtube_audio_wait_min_seconds,
+                    settings.youtube_audio_wait_max_seconds,
+                )
+                wait_max = max(
+                    settings.youtube_audio_wait_min_seconds,
+                    settings.youtube_audio_wait_max_seconds,
+                )
+                wait_seconds = random.uniform(
+                    wait_min,
+                    wait_max,
+                )
+            else:
+                wait_seconds = settings.request_delay_seconds
+            if wait_seconds:
+                time.sleep(wait_seconds)
 
     job = db.get(ScrapeJob, job_id)
     job.progress_percent = 100
@@ -823,6 +890,7 @@ def process_job(
                 job_id,
                 youtube_client,
                 youtube_playlist_client,
+                audio_transcriber,
             )
             return
 

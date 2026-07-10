@@ -351,6 +351,37 @@ def test_worker_marks_youtube_playlist_video_no_transcript_when_caption_api_fail
         assert db.scalar(select(func.count(TranscriptEmbedding.id))) == 0
 
 
+def test_worker_uses_audio_fallback_for_youtube_playlist_when_enabled(monkeypatch):
+    monkeypatch.setattr(settings, "youtube_audio_download_enabled", True)
+    monkeypatch.setattr(settings, "youtube_audio_wait_min_seconds", 0)
+    monkeypatch.setattr(settings, "youtube_audio_wait_max_seconds", 0)
+    with SessionLocal() as db:
+        job = ScrapeJob(
+            submitted_url="https://www.youtube.com/playlist?list=PL123",
+            normalized_path="youtube_playlist:PL123",
+        )
+        db.add(job)
+        db.commit()
+        job_id = job.id
+
+    process_job(
+        job_id,
+        youtube_client=FakeMissingYouTubeClient(),
+        youtube_playlist_client=FakeYouTubePlaylistClient(),
+        audio_transcriber=FakeAudioTranscriber(),
+    )
+
+    with SessionLocal() as db:
+        job = db.get(ScrapeJob, job_id)
+        video = db.scalar(select(Video))
+
+        assert job.status == JobStatus.completed
+        assert video.scrape_status == "completed"
+        assert video.transcript.source == "whisper_generated"
+        assert video.transcript.plain_text == "Generated from audio."
+        assert len(video.transcript.embeddings) == 1
+
+
 def test_youtube_backfill_updates_existing_missing_video():
     with SessionLocal() as db:
         course = Course(
