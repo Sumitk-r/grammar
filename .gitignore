@@ -5,4 +5,10 @@ __pycache__/
 .env
 grammar.db
 test.db
-
+cookies.txt
+uploads/
+exports/
+*.mp3
+*.mp4
+*.ogg
+*.wav

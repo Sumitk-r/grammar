@@ -16,9 +16,14 @@ class Settings(BaseSettings):
     yt_dlp_cookies_file: str | None = None
     audio_transcription_enabled: bool = True
     audio_transcription_max_duration_seconds: int = 1800
+    audio_upload_dir: str = "uploads/transcripts"
+    audio_upload_max_megabytes: int = 500
     faster_whisper_model: str = "tiny"
     faster_whisper_device: str = "cpu"
     faster_whisper_compute_type: str = "int8"
+    faster_whisper_beam_size: int = 5
+    faster_whisper_language: str | None = None
+    faster_whisper_vad_filter: bool = True
     embedding_dimensions: int = 128
     pgvector_enabled: bool = False
     display_timezone: str = "Asia/Kolkata"

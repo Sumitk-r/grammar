@@ -3,8 +3,8 @@
 {% block content %}
 <section class="hero">
   <div class="eyebrow">Transcript scraper</div>
-  <h1>Turn courses and playlists into a searchable transcript library.</h1>
-  <p class="hero-copy">Submit a course or playlist URL. The worker maps the source, finds videos, and stores available transcript in a structured database.</p>
+  <h1>Turn courses, playlists, and videos into a searchable transcript library.</h1>
+  <p class="hero-copy">Submit a Khan Academy course, YouTube playlist, or YouTube video URL. The worker maps the source, finds videos, and stores available transcripts in a structured database.</p>
   <form id="category-form" class="submit-card admin-card">
     <label for="admin-key">Admin key</label>
     <input id="admin-key" name="admin_key" type="password" required placeholder="Admin key" autocomplete="current-password" aria-describedby="category-message">
@@ -21,7 +21,14 @@
       <input id="course-url" name="url" type="url" required placeholder="Paste a URL to scrape" aria-describedby="form-message">
       <button type="submit">Start scraping</button>
     </div>
-    <p id="form-message" class="form-message">A separate worker process handles the source in the background.</p>
+    <label for="job-category">Category</label>
+    <select id="job-category" name="category_id" aria-describedby="form-message">
+      <option value="">Uncategorized</option>
+      {% for category in categories %}
+      <option value="{{ category.id }}">{{ category.name }}</option>
+      {% endfor %}
+    </select>
+    <p id="form-message" class="form-message">Choose a category, paste a course, playlist, or YouTube video URL, then start scraping. A separate worker process handles the source in the background.</p>
   </form>
 </section>
 
@@ -122,6 +129,7 @@ const form = document.getElementById("job-form");
 const categoryForm = document.getElementById("category-form");
 const message = document.getElementById("form-message");
 const categoryMessage = document.getElementById("category-message");
+const jobCategory = document.getElementById("job-category");
 const globalSearch = document.getElementById("global-search");
 const globalSearchCategory = document.getElementById("global-search-category");
 const globalSearchResults = document.getElementById("global-search-results");
@@ -145,7 +153,12 @@ categoryForm.addEventListener("submit", async (event) => {
     const data = await response.json();
     if (!response.ok) throw new Error(data.detail || "Unable to create category.");
     categoryForm.reset();
-    categoryMessage.textContent = "Category created. It is available in search filters.";
+    const jobOption = new Option(data.name, data.id);
+    const searchOption = new Option(data.name, data.id);
+    jobCategory.append(jobOption);
+    globalSearchCategory.append(searchOption);
+    jobCategory.value = data.id;
+    categoryMessage.textContent = "Category created. It is selected for the next scrape.";
   } catch (error) {
     categoryMessage.textContent = error.message;
     categoryMessage.className = "form-message error";
@@ -166,7 +179,8 @@ form.addEventListener("submit", async (event) => {
       method: "POST",
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify({
-        url: formData.get("url")
+        url: formData.get("url"),
+        category_id: formData.get("category_id") || null
       })
     });
     const data = await response.json();

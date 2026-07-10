@@ -6,7 +6,7 @@
   <div class="page-title-row">
     <div>
       <div class="eyebrow">Scrape job {{ job.id[:8] }}</div>
-      <h1>Course processing</h1>
+      <h1>Source processing</h1>
       <p class="muted break-word">{{ job.submitted_url }}</p>
     </div>
     <span id="status-badge" class="badge badge-{{ job.status.value }}">{{ job.status.value|replace("_", " ") }}</span>

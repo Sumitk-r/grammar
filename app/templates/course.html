@@ -29,7 +29,6 @@
     <a class="button-secondary link-button" href="/api/courses/{{ course.id }}/export.json">Export JSON</a>
     {% if transcript_count < video_count %}
     <button id="youtube-backfill" class="button-secondary" type="button">Fetch missing YouTube transcripts</button>
-    <button id="generate-missing" class="button-secondary" type="button">Generate missing transcripts</button>
     {% endif %}
     {% if "youtube.com" in course.source_url or "youtu.be" in course.source_url %}
     <a class="text-link source-link" href="{{ course.source_url }}" target="_blank" rel="noreferrer">View on YouTube</a>
@@ -119,7 +118,6 @@ const courseSearchSource = document.getElementById("course-search-source");
 const courseSearchStatus = document.getElementById("course-search-status");
 const backfillButton = document.getElementById("youtube-backfill");
 const deleteButton = document.getElementById("delete-course");
-const generateMissingButton = document.getElementById("generate-missing");
 const backfillMessage = document.getElementById("backfill-message");
 let timer;
 function courseAdminKey() {
@@ -151,25 +149,6 @@ backfillButton?.addEventListener("click", async () => {
     backfillMessage.textContent = data.detail || "Unable to start caption fetch.";
     backfillButton.disabled = false;
     backfillButton.textContent = "Fetch missing YouTube transcripts";
-  }
-});
-generateMissingButton?.addEventListener("click", async () => {
-  const adminKey = requireCourseAdminKey();
-  if (!adminKey) return;
-  generateMissingButton.disabled = true;
-  generateMissingButton.textContent = "Queueing generation...";
-  const response = await fetch("/api/courses/{{ course.id }}/generate-missing-transcripts", {
-    method: "POST",
-    headers: {"X-Admin-Key": adminKey}
-  });
-  const data = await response.json();
-  backfillMessage.hidden = false;
-  if (response.ok) {
-    backfillMessage.textContent = `Queued ${data.queued} transcript jobs. Reused ${data.reused} active jobs.`;
-  } else {
-    backfillMessage.textContent = data.detail || "Unable to queue transcript generation.";
-    generateMissingButton.disabled = false;
-    generateMissingButton.textContent = "Generate missing transcripts";
   }
 });
 deleteButton?.addEventListener("click", async () => {

@@ -91,9 +91,14 @@ Copy `.env.example` to `.env` and adjust values as needed.
 - `YT_DLP_COOKIES_FILE`: optional path to an exported YouTube cookies.txt file for VMs that hit bot checks
 - `AUDIO_TRANSCRIPTION_ENABLED`: allow admin-triggered audio transcription jobs
 - `AUDIO_TRANSCRIPTION_MAX_DURATION_SECONDS`: max video length for audio transcription
+- `AUDIO_UPLOAD_DIR`: server folder used for temporary admin audio/video uploads
+- `AUDIO_UPLOAD_MAX_MEGABYTES`: max upload size for admin audio/video transcription
 - `FASTER_WHISPER_MODEL`: faster-whisper model name, defaults to `tiny`
 - `FASTER_WHISPER_DEVICE`: faster-whisper device, defaults to `cpu`
 - `FASTER_WHISPER_COMPUTE_TYPE`: faster-whisper compute type, defaults to `int8`
+- `FASTER_WHISPER_BEAM_SIZE`: decoding beam size; higher is slower but usually better
+- `FASTER_WHISPER_LANGUAGE`: optional fixed language code like `en` or `hi`; leave blank for auto-detect
+- `FASTER_WHISPER_VAD_FILTER`: remove silence before transcription
 - `EMBEDDING_DIMENSIONS`: vector dimensions used for free local embeddings
 - `PGVECTOR_ENABLED`: set to `true` only after the Postgres pgvector extension is installed
 - `DISPLAY_TIMEZONE`: timezone used for timestamps in the web UI
@@ -113,15 +118,37 @@ YouTube cookies from a browser into a Netscape-format `cookies.txt`, copy it to
 the VM, set `YT_DLP_COOKIES_FILE=/home/ubuntu/grammar/cookies.txt`, and restart
 the API and worker. Keep this file private.
 
-When YouTube captions are unavailable, an admin can open the no-transcript video
-page and queue "Generate transcript". The worker downloads audio with `yt-dlp`,
-transcribes it with faster-whisper, stores the generated transcript and
-timestamps in the database, and all users then read the saved transcript. Install
-`ffmpeg` on the host before using this feature.
+When YouTube captions are unavailable, admins can generate transcripts with the
+local CLI workflow below. This keeps the heavy YouTube download/transcription
+work on the local machine, stores reusable transcript files, and avoids relying
+on a VM IP that YouTube may challenge. Install `ffmpeg` on the local machine
+before using this workflow.
 
 Search results are grouped by video and include matching transcript timestamps.
 Opening a timestamped result jumps to the closest transcript segment on the
 video page.
+
+For admin/local transcript preparation, use:
+
+```bash
+python -m app.cli youtube-local "https://www.youtube.com/watch?v=VIDEO_ID" ./exports/video-1
+```
+
+The command first tries existing YouTube captions. If captions are unavailable,
+it downloads the video locally with `yt-dlp`, extracts a mono 16 kHz WAV with
+FFmpeg, runs faster-whisper, and writes `transcript.txt`, `transcript.json`, and
+`transcript.srt` in the output folder.
+
+For playlist testing, process a few videos locally one by one:
+
+```bash
+python -m app.cli youtube-playlist-local "https://www.youtube.com/playlist?list=PLAYLIST_ID" ./exports/playlist-1 --limit 5
+```
+
+The playlist command tries captions first, falls back to local download plus
+faster-whisper when captions are unavailable, saves each video in its own folder,
+writes a `manifest.json`, and waits a random 30-40 seconds between videos by
+default.
 
 Production deployment helpers are in `deploy/`:
 
@@ -145,6 +172,7 @@ Core endpoints:
 - `GET /api/system/search-status`
 - `GET /api/videos/{video_id}/transcript`
 - `POST /api/videos/{video_id}/generate-transcript`
+- `POST /api/videos/{video_id}/upload-transcript-audio`
 - `POST /api/courses/{course_id}/generate-missing-transcripts`
 - `GET /api/courses/{course_id}/export.csv`
 - `GET /api/courses/{course_id}/export.json`

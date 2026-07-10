@@ -361,6 +361,12 @@ tr:last-child td { border-bottom: 0; }
 .transcript-empty { margin-top: 30px; }
 .generate-transcript-form { max-width: 680px; margin: 22px auto 0; text-align: left; }
 .generate-transcript-form label { display: block; font-size: .82rem; font-weight: 700; margin-bottom: 8px; color: var(--ink); }
+.generate-transcript-form input[type="file"] {
+  padding: 11px;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+}
 .admin-toolbar { max-width: 420px; margin: 0 0 24px; }
 .status-grid {
   display: grid;

@@ -35,8 +35,19 @@ class YouTubePlaylistClient:
             "extract_flat": "in_playlist",
             "skip_download": True,
         }
-        with YoutubeDL(add_cookiefile(options)) as ydl:
-            info = ydl.extract_info(source_url, download=False)
+        try:
+            with YoutubeDL(add_cookiefile(options)) as ydl:
+                info = ydl.extract_info(source_url, download=False)
+        except Exception as exc:
+            raise RuntimeError(
+                f"Unable to read YouTube playlist {playlist_id}: {exc}"
+            ) from exc
+
+        if not info:
+            raise RuntimeError(
+                f"Unable to read YouTube playlist {playlist_id}. "
+                "yt-dlp did not return playlist data."
+            )
 
         entries = []
         for entry in info.get("entries") or []:

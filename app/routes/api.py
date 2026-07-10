@@ -7,9 +7,10 @@ import json
 import re
 import subprocess
 import sys
+from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, status
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Header, HTTPException, Query, UploadFile, status
 from fastapi.responses import Response, StreamingResponse
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, selectinload
@@ -31,12 +32,27 @@ from app.models import (
 )
 from app.schemas import CategoryCreate, CategoryRead, JobCreate, JobCreated, TranscriptRead
 from app.services.embeddings import EMBEDDING_MODEL
-from app.services.job_processor import audio_transcript_path
+from app.services.job_processor import (
+    UPLOADED_AUDIO_TRANSCRIPT_PREFIX,
+    audio_transcript_path,
+    uploaded_audio_transcript_path,
+)
 from app.services.pgvector_search import hybrid_search_transcripts, pgvector_available
 from app.services.urls import InvalidCourseUrl, validate_course_url
 from app.services.youtube_backfill import backfill_missing_youtube_captions
 
 router = APIRouter(prefix="/api")
+ALLOWED_AUDIO_UPLOAD_EXTENSIONS = {
+    ".aac",
+    ".flac",
+    ".m4a",
+    ".mov",
+    ".mp3",
+    ".mp4",
+    ".ogg",
+    ".wav",
+    ".webm",
+}
 
 
 def slugify(value: str) -> str:
@@ -109,6 +125,51 @@ def queue_audio_transcript_job(db: Session, video: Video) -> tuple[ScrapeJob, bo
     video.scrape_error = None
     db.add(job)
     return job, False
+
+
+def active_transcript_generation_job(db: Session, video_id: str) -> ScrapeJob | None:
+    uploaded_prefix = f"{UPLOADED_AUDIO_TRANSCRIPT_PREFIX}{video_id}:%"
+    return db.scalar(
+        select(ScrapeJob)
+        .where(
+            or_(
+                ScrapeJob.normalized_path == audio_transcript_path(video_id),
+                ScrapeJob.normalized_path.like(uploaded_prefix),
+            ),
+            ScrapeJob.status.in_([JobStatus.queued, JobStatus.running]),
+        )
+        .order_by(ScrapeJob.created_at.desc())
+    )
+
+
+def save_uploaded_transcription_file(upload: UploadFile, filename: str) -> None:
+    upload_dir = Path(settings.audio_upload_dir).expanduser()
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    destination = upload_dir / filename
+    max_bytes = settings.audio_upload_max_megabytes * 1024 * 1024
+    written = 0
+    try:
+        with destination.open("wb") as output:
+            while True:
+                chunk = upload.file.read(1024 * 1024)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > max_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=(
+                            "Uploaded file is too large. "
+                            f"Limit is {settings.audio_upload_max_megabytes} MB."
+                        ),
+                    )
+                output.write(chunk)
+    except Exception:
+        destination.unlink(missing_ok=True)
+        raise
+    if written == 0:
+        destination.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
 
 def ytdlp_version() -> str | None:
@@ -480,6 +541,70 @@ def generate_video_transcript(
             if reused
             else "Transcript generation queued."
         ),
+    }
+
+
+@router.post("/videos/{video_id}/upload-transcript-audio", status_code=status.HTTP_202_ACCEPTED)
+def upload_video_transcript_audio(
+    video_id: str,
+    audio_file: UploadFile = File(...),
+    _: None = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    if not settings.audio_transcription_enabled:
+        raise HTTPException(status_code=503, detail="Audio transcription is disabled.")
+
+    video = db.scalar(
+        select(Video)
+        .where(Video.id == video_id)
+        .options(
+            selectinload(Video.transcript),
+            selectinload(Video.lesson).selectinload(Lesson.unit),
+        )
+    )
+    if video is None:
+        raise HTTPException(status_code=404, detail="Video not found")
+    if video.transcript is not None:
+        raise HTTPException(status_code=409, detail="This video already has a transcript.")
+
+    original_filename = audio_file.filename or "uploaded-audio"
+    suffix = Path(original_filename).suffix.lower()
+    if suffix not in ALLOWED_AUDIO_UPLOAD_EXTENSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Upload an audio or video file with one of these extensions: "
+                + ", ".join(sorted(ALLOWED_AUDIO_UPLOAD_EXTENSIONS))
+            ),
+        )
+
+    active = active_transcript_generation_job(db, video.id)
+    if active is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="Transcript generation is already queued or running for this video.",
+        )
+
+    job = ScrapeJob(
+        submitted_url=original_filename,
+        normalized_path="uploaded_audio_transcript:pending",
+        course_id=video.lesson.unit.course_id,
+        total_videos=1,
+        current_step="Waiting for worker",
+    )
+    db.add(job)
+    db.flush()
+    stored_filename = f"{job.id}{suffix}"
+    save_uploaded_transcription_file(audio_file, stored_filename)
+    job.normalized_path = uploaded_audio_transcript_path(video.id, stored_filename)
+    video.scrape_status = "queued_transcription"
+    video.scrape_error = None
+    db.commit()
+    db.refresh(job)
+    return {
+        "status": job.status.value,
+        "job_id": job.id,
+        "message": "Uploaded file transcript generation queued.",
     }
 
 

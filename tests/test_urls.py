@@ -20,6 +20,21 @@ def test_valid_youtube_playlist_url_is_detected():
 
 
 @pytest.mark.parametrize(
+    ("url", "expected_id"),
+    [
+        ("https://www.youtube.com/watch?v=abc123XYZ_9", "abc123XYZ_9"),
+        ("https://youtu.be/abc123XYZ_9", "abc123XYZ_9"),
+        ("https://www.youtube.com/shorts/abc123XYZ_9", "abc123XYZ_9"),
+    ],
+)
+def test_valid_youtube_video_url_is_detected(url, expected_id):
+    result = validate_course_url(url)
+
+    assert result.normalized_path == f"youtube_video:{expected_id}"
+    assert result.source_type == "youtube_video"
+
+
+@pytest.mark.parametrize(
     "url",
     [
         "https://example.com/humanities/grammar",

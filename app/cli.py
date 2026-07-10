@@ -6,6 +6,12 @@ from sqlalchemy.orm import selectinload
 from app.database import SessionLocal, create_tables
 from app.importer import import_transcript_csv
 from app.models import Transcript
+from app.services.local_youtube_transcriber import (
+    LocalYouTubeTranscriptError,
+    LocalYouTubePlaylistTranscriptExporter,
+    LocalYouTubeTranscriptExporter,
+    youtube_playlist_id_from_url,
+)
 from app.services.youtube_backfill import backfill_missing_youtube_captions
 from app.worker import run_worker
 
@@ -71,9 +77,50 @@ def main() -> None:
     )
     backfill_parser.add_argument("course_id")
     backfill_parser.add_argument("--limit", type=int)
+    youtube_local_parser = subparsers.add_parser(
+        "youtube-local",
+        help="Export one YouTube video transcript locally to txt/json/srt",
+    )
+    youtube_local_parser.add_argument("url")
+    youtube_local_parser.add_argument("output_dir")
+    youtube_local_parser.add_argument(
+        "--languages",
+        default=None,
+        help="Comma-separated caption languages, for example en,en-IN,hi",
+    )
+    youtube_playlist_local_parser = subparsers.add_parser(
+        "youtube-playlist-local",
+        help="Export YouTube playlist transcripts locally one video at a time",
+    )
+    youtube_playlist_local_parser.add_argument("playlist_url")
+    youtube_playlist_local_parser.add_argument("output_dir")
+    youtube_playlist_local_parser.add_argument(
+        "--limit",
+        type=int,
+        default=5,
+        help="Number of videos to process first; default is 5",
+    )
+    youtube_playlist_local_parser.add_argument(
+        "--sleep-min",
+        type=float,
+        default=30,
+        help="Minimum random wait between videos in seconds; default is 30",
+    )
+    youtube_playlist_local_parser.add_argument(
+        "--sleep-max",
+        type=float,
+        default=40,
+        help="Maximum random wait between videos in seconds; default is 40",
+    )
+    youtube_playlist_local_parser.add_argument(
+        "--languages",
+        default=None,
+        help="Comma-separated caption languages, for example en,en-IN,hi",
+    )
 
     args = parser.parse_args()
-    create_tables()
+    if args.command not in {"youtube-local", "youtube-playlist-local"}:
+        create_tables()
 
     if args.command == "import-csv":
         with SessionLocal() as db:
@@ -96,6 +143,47 @@ def main() -> None:
             f"{result['unavailable']} unavailable; "
             f"{result['skipped']} skipped"
         )
+    elif args.command == "youtube-local":
+        languages = (
+            [language.strip() for language in args.languages.split(",") if language.strip()]
+            if args.languages
+            else None
+        )
+        result = LocalYouTubeTranscriptExporter(languages=languages).export(
+            args.url,
+            args.output_dir,
+        )
+        print(f"Transcript source: {result.transcript_source}")
+        print(f"Video title: {result.title}")
+        print(f"Saved TXT: {result.transcript_txt}")
+        print(f"Saved JSON: {result.transcript_json}")
+        print(f"Saved SRT: {result.transcript_srt}")
+        if result.downloaded_video:
+            print(f"Downloaded video: {result.downloaded_video}")
+        if result.extracted_audio:
+            print(f"Extracted WAV: {result.extracted_audio}")
+    elif args.command == "youtube-playlist-local":
+        languages = (
+            [language.strip() for language in args.languages.split(",") if language.strip()]
+            if args.languages
+            else None
+        )
+        try:
+            playlist_id = youtube_playlist_id_from_url(args.playlist_url)
+            print(f"Processing playlist ID: {playlist_id}")
+            result = LocalYouTubePlaylistTranscriptExporter(languages=languages).export_playlist(
+                args.playlist_url,
+                args.output_dir,
+                limit=args.limit,
+                sleep_min_seconds=args.sleep_min,
+                sleep_max_seconds=args.sleep_max,
+            )
+        except (LocalYouTubeTranscriptError, RuntimeError) as exc:
+            raise SystemExit(f"Error: {exc}") from exc
+        print(f"Playlist: {result.title}")
+        print(f"Processed: {result.processed}")
+        print(f"Failed: {result.failed}")
+        print(f"Manifest: {result.manifest_path}")
 
 
 if __name__ == "__main__":

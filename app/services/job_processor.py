@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import select
@@ -28,7 +29,12 @@ from app.services.audio_transcription import (
 from app.services.khan_client import KhanClient, VideoCandidate, full_url
 from app.services.pgvector_search import sync_pgvector_embeddings
 from app.services.transcript_chunks import transcript_chunk_rows
-from app.services.urls import is_youtube_playlist_path, youtube_playlist_id_from_path
+from app.services.urls import (
+    is_youtube_playlist_path,
+    is_youtube_video_path,
+    youtube_playlist_id_from_path,
+    youtube_video_id_from_path,
+)
 from app.services.youtube_client import (
     YouTubeCaptionClient,
     YouTubeCaptionUnavailable,
@@ -41,6 +47,7 @@ from app.services.youtube_playlist_client import (
 
 logger = logging.getLogger(__name__)
 AUDIO_TRANSCRIPT_PREFIX = "audio_transcript:"
+UPLOADED_AUDIO_TRANSCRIPT_PREFIX = "uploaded_audio_transcript:"
 
 
 def now() -> datetime:
@@ -215,6 +222,28 @@ def video_id_from_audio_transcript_path(value: str) -> str:
     return value.removeprefix(AUDIO_TRANSCRIPT_PREFIX)
 
 
+def uploaded_audio_transcript_path(video_id: str, filename: str) -> str:
+    return f"{UPLOADED_AUDIO_TRANSCRIPT_PREFIX}{video_id}:{Path(filename).name}"
+
+
+def is_uploaded_audio_transcript_path(value: str) -> bool:
+    return value.startswith(UPLOADED_AUDIO_TRANSCRIPT_PREFIX)
+
+
+def uploaded_audio_details_from_path(value: str) -> tuple[str, str]:
+    details = value.removeprefix(UPLOADED_AUDIO_TRANSCRIPT_PREFIX)
+    video_id, separator, filename = details.partition(":")
+    if not video_id or not separator or not filename:
+        raise AudioTranscriptionUnavailable("Uploaded transcript job path is invalid.")
+    return video_id, Path(filename).name
+
+
+def uploaded_audio_file_path(filename: str) -> Path:
+    upload_dir = Path(settings.audio_upload_dir).expanduser()
+    path = upload_dir / Path(filename).name
+    return path
+
+
 def _upsert_youtube_playlist_course(
     db: Session,
     playlist: YouTubePlaylistData,
@@ -300,6 +329,134 @@ def _upsert_youtube_playlist_video(
     video.duration_seconds = playlist_video.duration_seconds
     video.content_kind = "YouTubeVideo"
     return video
+
+
+def _upsert_youtube_video_source(
+    db: Session,
+    video_id: str,
+    category_id: str | None,
+) -> tuple[Course, Video]:
+    normalized_path = f"youtube_video:{video_id}"
+    source_url = f"https://www.youtube.com/watch?v={video_id}"
+    title = f"YouTube video {video_id}"
+
+    course = db.scalar(select(Course).where(Course.relative_url == normalized_path))
+    if course is None:
+        course = Course(
+            category_id=category_id,
+            title=title,
+            slug=f"youtube-video-{video_id}",
+            relative_url=normalized_path,
+            source_url=source_url,
+            description="Single YouTube video transcript.",
+        )
+        db.add(course)
+    else:
+        course.category_id = category_id
+        course.title = course.title or title
+        course.source_url = source_url
+        course.description = course.description or "Single YouTube video transcript."
+    db.flush()
+
+    unit = db.scalar(select(Unit).where(Unit.course_id == course.id, Unit.unit_index == 1))
+    if unit is None:
+        unit = Unit(
+            course=course,
+            unit_index=1,
+            title="YouTube video",
+            slug="youtube-video",
+            relative_url=normalized_path,
+        )
+        db.add(unit)
+    else:
+        unit.title = "YouTube video"
+        unit.relative_url = normalized_path
+    db.flush()
+
+    lesson = db.scalar(
+        select(Lesson).where(Lesson.unit_id == unit.id, Lesson.lesson_index == 1)
+    )
+    if lesson is None:
+        lesson = Lesson(
+            unit=unit,
+            lesson_index=1,
+            title="Transcript",
+            slug="transcript",
+            relative_url=normalized_path,
+        )
+        db.add(lesson)
+    else:
+        lesson.title = "Transcript"
+        lesson.relative_url = normalized_path
+    db.flush()
+
+    video = db.scalar(select(Video).where(Video.relative_url == normalized_path))
+    if video is None:
+        video = Video(
+            lesson=lesson,
+            video_index=1,
+            title=title,
+            relative_url=normalized_path,
+            full_url=source_url,
+            youtube_id=video_id,
+            content_kind="YouTubeVideo",
+        )
+        db.add(video)
+    else:
+        video.lesson = lesson
+        video.video_index = 1
+    video.khan_video_id = None
+    video.title = title
+    video.full_url = source_url
+    video.youtube_id = video_id
+    video.content_kind = "YouTubeVideo"
+    return course, video
+
+
+def _process_youtube_video_job(
+    db: Session,
+    job_id: str,
+    youtube_client: YouTubeCaptionClient | None,
+) -> None:
+    if youtube_client is None:
+        youtube_client = YouTubeCaptionClient(_youtube_languages())
+
+    job = db.get(ScrapeJob, job_id)
+    video_id = youtube_video_id_from_path(job.normalized_path)
+    job.current_step = "Fetching YouTube transcript"
+    job.total_videos = 1
+    db.commit()
+
+    course, video = _upsert_youtube_video_source(db, video_id, job.category_id)
+    job.course = course
+    add_event(db, job, f"Processing YouTube video {video_id}")
+    db.commit()
+
+    try:
+        youtube_transcript = youtube_client.fetch(video_id)
+        _replace_transcript(
+            db,
+            video,
+            youtube_transcript.plain_text,
+            youtube_transcript.segments,
+            source="youtube_captions",
+            language_code=youtube_transcript.language_code,
+        )
+        video.scrape_status = "completed"
+        video.scrape_error = None
+        job.processed_videos = 1
+        add_event(db, job, "Stored YouTube transcript")
+    except YouTubeCaptionUnavailable as exc:
+        video.scrape_status = "no_transcript"
+        video.scrape_error = f"YouTube captions unavailable: {exc}"
+        job.processed_videos = 1
+        add_event(db, job, "No transcript was available for this YouTube video", "warning")
+
+    job.progress_percent = 100
+    job.finished_at = now()
+    job.status = JobStatus.completed
+    job.current_step = "Finished"
+    db.commit()
 
 
 def _process_youtube_playlist_job(
@@ -501,6 +658,96 @@ def _process_audio_transcript_job(
     db.commit()
 
 
+def _process_uploaded_audio_transcript_job(
+    db: Session,
+    job_id: str,
+    transcriber: FasterWhisperTranscriber | None = None,
+) -> None:
+    transcriber = transcriber or FasterWhisperTranscriber()
+
+    def update_progress(step: str, progress_percent: int) -> None:
+        progress_job = db.get(ScrapeJob, job_id)
+        if progress_job is None or progress_job.status != JobStatus.running:
+            return
+        progress_job.current_step = step
+        progress_job.progress_percent = max(
+            progress_job.progress_percent or 0,
+            progress_percent,
+        )
+        db.commit()
+
+    job = db.get(ScrapeJob, job_id)
+    video_id, filename = uploaded_audio_details_from_path(job.normalized_path)
+    video = db.get(Video, video_id)
+    if video is None:
+        raise AudioTranscriptionUnavailable("Video not found.")
+
+    upload_path = uploaded_audio_file_path(filename)
+    if not upload_path.exists():
+        raise AudioTranscriptionUnavailable("Uploaded audio file was not found.")
+
+    unit = video.lesson.unit
+    job.course_id = unit.course_id
+    job.total_videos = 1
+    job.current_step = "Generating transcript from uploaded file"
+    add_event(db, job, f"Uploaded file transcription started for {video.title}")
+
+    if video.transcript is not None:
+        job.processed_videos = 1
+        job.progress_percent = 100
+        job.status = JobStatus.completed
+        job.current_step = "Transcript already exists"
+        job.finished_at = now()
+        add_event(db, job, "Skipped because the video already has a transcript")
+        db.commit()
+        return
+
+    video.scrape_status = "transcribing"
+    video.scrape_error = None
+    db.commit()
+
+    try:
+        result = transcriber.transcribe_file(upload_path, progress_callback=update_progress)
+    except Exception as exc:
+        job = db.get(ScrapeJob, job_id)
+        video = db.get(Video, video_id)
+        video.scrape_status = "no_transcript"
+        video.scrape_error = f"Uploaded file transcription failed: {exc}"
+        job.failed_videos = 1
+        job.progress_percent = 100
+        job.status = JobStatus.failed
+        job.current_step = "Failed"
+        job.error_message = str(exc)
+        job.finished_at = now()
+        add_event(db, job, f"Uploaded file transcription failed: {exc}", "error")
+        db.commit()
+        return
+
+    job = db.get(ScrapeJob, job_id)
+    video = db.get(Video, video_id)
+    _replace_transcript(
+        db,
+        video,
+        result.plain_text,
+        result.segments,
+        source="whisper_generated",
+        language_code=result.language_code,
+    )
+    video.scrape_status = "completed"
+    video.scrape_error = None
+    job.processed_videos = 1
+    job.progress_percent = 100
+    job.status = JobStatus.completed
+    job.current_step = "Finished"
+    job.finished_at = now()
+    add_event(db, job, f"Generated transcript from uploaded file for {video.title}")
+    db.commit()
+    try:
+        upload_path.unlink()
+    except OSError as exc:
+        logger.warning("Could not remove uploaded audio file %s: %s", upload_path, exc)
+
+
 def process_job(
     job_id: str,
     client: KhanClient | None = None,
@@ -530,8 +777,16 @@ def process_job(
             )
             return
 
+        if is_youtube_video_path(job.normalized_path):
+            _process_youtube_video_job(db, job_id, youtube_client)
+            return
+
         if is_audio_transcript_path(job.normalized_path):
             _process_audio_transcript_job(db, job_id, audio_transcriber)
+            return
+
+        if is_uploaded_audio_transcript_path(job.normalized_path):
+            _process_uploaded_audio_transcript_job(db, job_id, audio_transcriber)
             return
 
         client = client or KhanClient(settings.khan_country_code, settings.khan_cookie)

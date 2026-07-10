@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import subprocess
 from dataclasses import dataclass
 from collections.abc import Callable
 from pathlib import Path
@@ -41,10 +42,19 @@ class FasterWhisperTranscriber:
         device: str | None = None,
         compute_type: str | None = None,
         max_duration_seconds: int | None = None,
+        beam_size: int | None = None,
+        language: str | None = None,
+        vad_filter: bool | None = None,
     ):
         self.model_name = model_name or settings.faster_whisper_model
         self.device = device or settings.faster_whisper_device
         self.compute_type = compute_type or settings.faster_whisper_compute_type
+        self.beam_size = beam_size if beam_size is not None else settings.faster_whisper_beam_size
+        configured_language = language if language is not None else settings.faster_whisper_language
+        self.language = configured_language.strip() if configured_language else None
+        self.vad_filter = (
+            vad_filter if vad_filter is not None else settings.faster_whisper_vad_filter
+        )
         self.max_duration_seconds = (
             max_duration_seconds
             if max_duration_seconds is not None
@@ -56,6 +66,88 @@ class FasterWhisperTranscriber:
         video_url: str,
         progress_callback: ProgressCallback | None = None,
     ) -> AudioTranscriptionResult:
+        with TemporaryDirectory(prefix="aveti-audio-") as temp_dir:
+            self._notify(progress_callback, "Downloading source audio", 20)
+            audio_path = self._download_audio(video_url, Path(temp_dir))
+            prepared_path = self._prepare_audio_for_whisper(
+                audio_path,
+                Path(temp_dir),
+                progress_callback,
+                progress_percent=35,
+            )
+            return self._transcribe_audio_path(
+                prepared_path,
+                progress_callback,
+                loading_progress=45,
+                transcribing_progress=60,
+            )
+
+    def transcribe_file(
+        self,
+        audio_path: str | Path,
+        progress_callback: ProgressCallback | None = None,
+    ) -> AudioTranscriptionResult:
+        path = Path(audio_path)
+        if not path.exists():
+            raise AudioTranscriptionUnavailable("Uploaded audio file was not found.")
+        self._notify(progress_callback, "Preparing uploaded audio", 10)
+        with TemporaryDirectory(prefix="aveti-upload-audio-") as temp_dir:
+            prepared_path = self._prepare_audio_for_whisper(
+                path,
+                Path(temp_dir),
+                progress_callback,
+                progress_percent=20,
+            )
+            return self._transcribe_audio_path(
+                prepared_path,
+                progress_callback,
+                loading_progress=35,
+                transcribing_progress=50,
+            )
+
+    def _prepare_audio_for_whisper(
+        self,
+        source_path: Path,
+        temp_dir: Path,
+        progress_callback: ProgressCallback | None,
+        progress_percent: int,
+    ) -> Path:
+        self._notify(progress_callback, "Normalizing audio for transcription", progress_percent)
+        output_path = temp_dir / "whisper-input.wav"
+        command = [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(source_path),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-af",
+            "loudnorm=I=-16:TP=-1.5:LRA=11",
+            str(output_path),
+        ]
+        try:
+            subprocess.run(command, check=True, capture_output=True, text=True)
+        except FileNotFoundError as exc:
+            raise AudioTranscriptionUnavailable(
+                "FFmpeg is not installed or not in PATH. Install FFmpeg before audio transcription."
+            ) from exc
+        except subprocess.CalledProcessError as exc:
+            error_text = (exc.stderr or exc.stdout or "").strip()
+            raise AudioTranscriptionUnavailable(
+                f"FFmpeg could not prepare audio for transcription: {error_text}"
+            ) from exc
+        return output_path
+
+    def _transcribe_audio_path(
+        self,
+        audio_path: Path,
+        progress_callback: ProgressCallback | None,
+        loading_progress: int,
+        transcribing_progress: int,
+    ) -> AudioTranscriptionResult:
         try:
             from faster_whisper import WhisperModel
         except ImportError as exc:
@@ -63,39 +155,48 @@ class FasterWhisperTranscriber:
                 "faster-whisper is not installed. Run `pip install -r requirements.txt`."
             ) from exc
 
-        with TemporaryDirectory(prefix="aveti-audio-") as temp_dir:
-            self._notify(progress_callback, "Downloading source audio", 20)
-            audio_path = self._download_audio(video_url, Path(temp_dir))
-            self._notify(progress_callback, "Loading faster-whisper model", 45)
-            model = WhisperModel(
-                self.model_name,
-                device=self.device,
-                compute_type=self.compute_type,
-            )
-            self._notify(progress_callback, "Transcribing audio", 60)
-            segments_iter, info = model.transcribe(str(audio_path), vad_filter=True)
-            duration = getattr(info, "duration_after_vad", None) or getattr(info, "duration", None)
-            last_progress = 60
-            segments = []
-            text_parts = []
-            for index, segment in enumerate(segments_iter):
-                text = segment.text.strip()
-                if not text:
-                    continue
-                if duration:
-                    segment_progress = min(95, 60 + round((float(segment.end) / float(duration)) * 35))
-                    if segment_progress > last_progress:
-                        last_progress = segment_progress
-                        self._notify(progress_callback, "Transcribing audio", segment_progress)
-                text_parts.append(text)
-                segments.append(
-                    {
-                        "segment_index": index,
-                        "start_time_seconds": float(segment.start),
-                        "end_time_seconds": float(segment.end),
-                        "text": text,
-                    }
+        self._notify(progress_callback, "Loading faster-whisper model", loading_progress)
+        model = WhisperModel(
+            self.model_name,
+            device=self.device,
+            compute_type=self.compute_type,
+        )
+        self._notify(progress_callback, "Transcribing audio", transcribing_progress)
+        transcribe_options: dict[str, Any] = {
+            "beam_size": self.beam_size,
+            "vad_filter": self.vad_filter,
+            "condition_on_previous_text": False,
+        }
+        if self.language:
+            transcribe_options["language"] = self.language
+        segments_iter, info = model.transcribe(str(audio_path), **transcribe_options)
+        duration = getattr(info, "duration_after_vad", None) or getattr(info, "duration", None)
+        last_progress = transcribing_progress
+        segments = []
+        text_parts = []
+        for index, segment in enumerate(segments_iter):
+            text = segment.text.strip()
+            if not text:
+                continue
+            if duration:
+                progress_span = 95 - transcribing_progress
+                segment_progress = min(
+                    95,
+                    transcribing_progress
+                    + round((float(segment.end) / float(duration)) * progress_span),
                 )
+                if segment_progress > last_progress:
+                    last_progress = segment_progress
+                    self._notify(progress_callback, "Transcribing audio", segment_progress)
+            text_parts.append(text)
+            segments.append(
+                {
+                    "segment_index": index,
+                    "start_time_seconds": float(segment.start),
+                    "end_time_seconds": float(segment.end),
+                    "text": text,
+                }
+            )
 
         plain_text = "\n".join(text_parts).strip()
         if not plain_text:

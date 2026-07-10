@@ -1,10 +1,12 @@
 from sqlalchemy import func, select
 
+from app.config import settings
 from app.database import SessionLocal
 from app.models import (
     Category,
     Course,
     JobStatus,
+    Lesson,
     ScrapeJob,
     Transcript,
     TranscriptEmbedding,
@@ -14,7 +16,10 @@ from app.models import (
 )
 from app.services.job_processor import process_job
 from app.services.audio_transcription import AudioTranscriptionResult
-from app.services.job_processor import audio_transcript_path
+from app.services.job_processor import (
+    audio_transcript_path,
+    uploaded_audio_transcript_path,
+)
 from app.services.khan_client import VideoCandidate
 from app.services.youtube_client import YouTubeCaptionResult
 from app.services.youtube_backfill import backfill_missing_youtube_captions
@@ -158,6 +163,24 @@ class FakeAudioTranscriber:
             ],
         )
 
+    def transcribe_file(self, audio_path, progress_callback=None):
+        assert str(audio_path).endswith(".mp3")
+        if progress_callback is not None:
+            progress_callback("Preparing uploaded audio", 10)
+            progress_callback("Transcribing audio", 75)
+        return AudioTranscriptionResult(
+            plain_text="Generated from uploaded audio.",
+            language_code="en",
+            segments=[
+                {
+                    "segment_index": 0,
+                    "start_time_seconds": 0.0,
+                    "end_time_seconds": 3.0,
+                    "text": "Generated from uploaded audio.",
+                }
+            ],
+        )
+
 
 def test_khan_subtitle_times_are_converted_from_milliseconds():
     from app.services.khan_client import KhanClient
@@ -264,6 +287,36 @@ def test_worker_processes_youtube_playlist_job():
         assert job.processed_videos == 1
         assert course.relative_url == "youtube_playlist:PL123"
         assert course.source_url == "https://www.youtube.com/playlist?list=PL123"
+        assert video.content_kind == "YouTubeVideo"
+        assert video.youtube_id == "abc123"
+        assert video.transcript.plain_text == "A caption supplied by YouTube."
+        assert video.transcript.source == "youtube_captions"
+        assert len(video.transcript.embeddings) == 1
+
+
+def test_worker_processes_single_youtube_video_job():
+    with SessionLocal() as db:
+        job = ScrapeJob(
+            submitted_url="https://www.youtube.com/watch?v=abc123",
+            normalized_path="youtube_video:abc123",
+        )
+        db.add(job)
+        db.commit()
+        job_id = job.id
+
+    process_job(job_id, youtube_client=FakeYouTubeClient())
+
+    with SessionLocal() as db:
+        job = db.get(ScrapeJob, job_id)
+        course = db.scalar(select(Course))
+        video = db.scalar(select(Video))
+
+        assert job.status == JobStatus.completed
+        assert job.progress_percent == 100
+        assert job.total_videos == 1
+        assert job.processed_videos == 1
+        assert course.relative_url == "youtube_video:abc123"
+        assert course.source_url == "https://www.youtube.com/watch?v=abc123"
         assert video.content_kind == "YouTubeVideo"
         assert video.youtube_id == "abc123"
         assert video.transcript.plain_text == "A caption supplied by YouTube."
@@ -381,3 +434,57 @@ def test_worker_generates_audio_transcript_for_missing_youtube_video():
         assert video.transcript.plain_text == "Generated from audio."
         assert video.transcript.segments[0].end_time_seconds == 2.5
         assert len(video.transcript.embeddings) == 1
+
+
+def test_worker_generates_transcript_from_uploaded_audio_file(tmp_path):
+    old_upload_dir = settings.audio_upload_dir
+    settings.audio_upload_dir = str(tmp_path)
+    upload_filename = "uploaded.mp3"
+    (tmp_path / upload_filename).write_bytes(b"fake audio")
+    try:
+        with SessionLocal() as db:
+            course = Course(
+                title="Playlist",
+                slug="playlist",
+                relative_url="youtube_playlist:PL123",
+                source_url="https://www.youtube.com/playlist?list=PL123",
+            )
+            unit = Unit(course=course, unit_index=1, title="YouTube playlist")
+            lesson = Lesson(unit=unit, lesson_index=1, title="Videos")
+            video = Video(
+                lesson=lesson,
+                video_index=1,
+                title="Missing transcript video",
+                relative_url="youtube:playlist:PL123:video:abc123",
+                full_url="https://www.youtube.com/watch?v=abc123",
+                youtube_id="abc123",
+                content_kind="YouTubeVideo",
+                scrape_status="queued_transcription",
+            )
+            db.add(course)
+            db.flush()
+            job = ScrapeJob(
+                submitted_url="lecture.mp3",
+                normalized_path=uploaded_audio_transcript_path(video.id, upload_filename),
+                course_id=course.id,
+                total_videos=1,
+            )
+            db.add(job)
+            db.commit()
+            job_id = job.id
+
+        process_job(job_id, audio_transcriber=FakeAudioTranscriber())
+
+        with SessionLocal() as db:
+            job = db.get(ScrapeJob, job_id)
+            video = db.scalar(select(Video))
+            assert job.status == JobStatus.completed
+            assert job.progress_percent == 100
+            assert video.scrape_status == "completed"
+            assert video.transcript.source == "whisper_generated"
+            assert video.transcript.plain_text == "Generated from uploaded audio."
+            assert video.transcript.segments[0].end_time_seconds == 3.0
+            assert len(video.transcript.embeddings) == 1
+            assert not (tmp_path / upload_filename).exists()
+    finally:
+        settings.audio_upload_dir = old_upload_dir
