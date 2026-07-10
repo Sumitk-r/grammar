@@ -618,6 +618,55 @@ def _process_audio_transcript_job(
     db.commit()
 
     try:
+        youtube_transcript = YouTubeCaptionClient(_youtube_languages()).fetch(video.youtube_id)
+    except YouTubeCaptionUnavailable as caption_exc:
+        add_event(
+            db,
+            job,
+            f"YouTube captions unavailable before audio fallback: {caption_exc}",
+            "warning",
+        )
+        if not settings.youtube_audio_download_enabled:
+            message = (
+                "No YouTube captions were available, and server-side YouTube audio "
+                "download is disabled because VM IPs are often blocked by YouTube."
+            )
+            job = db.get(ScrapeJob, job_id)
+            video = db.get(Video, video_id)
+            video.scrape_status = "no_transcript"
+            video.scrape_error = message
+            job.processed_videos = 1
+            job.progress_percent = 100
+            job.status = JobStatus.completed_with_errors
+            job.current_step = "No transcript available"
+            job.error_message = message
+            job.finished_at = now()
+            add_event(db, job, message, "warning")
+            db.commit()
+            return
+    else:
+        job = db.get(ScrapeJob, job_id)
+        video = db.get(Video, video_id)
+        _replace_transcript(
+            db,
+            video,
+            youtube_transcript.plain_text,
+            youtube_transcript.segments,
+            source="youtube_captions",
+            language_code=youtube_transcript.language_code,
+        )
+        video.scrape_status = "completed"
+        video.scrape_error = None
+        job.processed_videos = 1
+        job.progress_percent = 100
+        job.status = JobStatus.completed
+        job.current_step = "Finished"
+        job.finished_at = now()
+        add_event(db, job, f"Stored YouTube transcript for {video.title}")
+        db.commit()
+        return
+
+    try:
         result = transcriber.transcribe_video(
             f"https://www.youtube.com/watch?v={video.youtube_id}",
             progress_callback=update_progress,

@@ -90,6 +90,7 @@ Copy `.env.example` to `.env` and adjust values as needed.
 - `YOUTUBE_LANGUAGES`: preferred YouTube caption language codes
 - `YT_DLP_COOKIES_FILE`: optional path to an exported YouTube cookies.txt file for VMs that hit bot checks
 - `AUDIO_TRANSCRIPTION_ENABLED`: allow admin-triggered audio transcription jobs
+- `YOUTUBE_AUDIO_DOWNLOAD_ENABLED`: allow server-side YouTube audio download fallback; keep `false` on VMs that hit YouTube bot checks
 - `AUDIO_TRANSCRIPTION_MAX_DURATION_SECONDS`: max video length for audio transcription
 - `AUDIO_UPLOAD_DIR`: server folder used for temporary admin audio/video uploads
 - `AUDIO_UPLOAD_MAX_MEGABYTES`: max upload size for admin audio/video transcription

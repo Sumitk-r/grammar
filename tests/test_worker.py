@@ -15,6 +15,7 @@ from app.models import (
     Video,
 )
 from app.services.job_processor import process_job
+import app.services.job_processor as job_processor_module
 from app.services.audio_transcription import AudioTranscriptionResult
 from app.services.job_processor import (
     audio_transcript_path,
@@ -388,7 +389,110 @@ def test_youtube_backfill_updates_existing_missing_video():
         assert video.transcript.source == "youtube_captions"
 
 
-def test_worker_generates_audio_transcript_for_missing_youtube_video():
+def test_worker_retries_youtube_captions_before_audio_generation(monkeypatch):
+    monkeypatch.setattr(
+        job_processor_module,
+        "YouTubeCaptionClient",
+        lambda languages: FakeYouTubeClient(),
+    )
+    with SessionLocal() as db:
+        course = Course(
+            title="Playlist",
+            slug="playlist",
+            relative_url="youtube_playlist:PL123",
+            source_url="https://www.youtube.com/playlist?list=PL123",
+        )
+        unit = Unit(course=course, unit_index=1, title="YouTube playlist")
+        lesson = Lesson(unit=unit, lesson_index=1, title="Videos")
+        video = Video(
+            lesson=lesson,
+            video_index=1,
+            title="Missing transcript video",
+            relative_url="youtube:playlist:PL123:video:abc123",
+            full_url="https://www.youtube.com/watch?v=abc123",
+            youtube_id="abc123",
+            content_kind="YouTubeVideo",
+            scrape_status="no_transcript",
+        )
+        db.add(course)
+        db.flush()
+        job = ScrapeJob(
+            submitted_url=video.full_url,
+            normalized_path=audio_transcript_path(video.id),
+            course_id=course.id,
+            total_videos=1,
+        )
+        db.add(job)
+        db.commit()
+        job_id = job.id
+
+    process_job(job_id, audio_transcriber=FakeAudioTranscriber())
+
+    with SessionLocal() as db:
+        job = db.get(ScrapeJob, job_id)
+        video = db.scalar(select(Video))
+        assert job.status == JobStatus.completed
+        assert video.scrape_status == "completed"
+        assert video.transcript.source == "youtube_captions"
+        assert video.transcript.plain_text == "A caption supplied by YouTube."
+
+
+def test_worker_skips_audio_download_when_youtube_audio_disabled(monkeypatch):
+    monkeypatch.setattr(settings, "youtube_audio_download_enabled", False)
+    monkeypatch.setattr(
+        job_processor_module,
+        "YouTubeCaptionClient",
+        lambda languages: FakeMissingYouTubeClient(),
+    )
+    with SessionLocal() as db:
+        course = Course(
+            title="Playlist",
+            slug="playlist",
+            relative_url="youtube_playlist:PL123",
+            source_url="https://www.youtube.com/playlist?list=PL123",
+        )
+        unit = Unit(course=course, unit_index=1, title="YouTube playlist")
+        lesson = Lesson(unit=unit, lesson_index=1, title="Videos")
+        video = Video(
+            lesson=lesson,
+            video_index=1,
+            title="Missing transcript video",
+            relative_url="youtube:playlist:PL123:video:abc123",
+            full_url="https://www.youtube.com/watch?v=abc123",
+            youtube_id="abc123",
+            content_kind="YouTubeVideo",
+            scrape_status="no_transcript",
+        )
+        db.add(course)
+        db.flush()
+        job = ScrapeJob(
+            submitted_url=video.full_url,
+            normalized_path=audio_transcript_path(video.id),
+            course_id=course.id,
+            total_videos=1,
+        )
+        db.add(job)
+        db.commit()
+        job_id = job.id
+
+    process_job(job_id, audio_transcriber=FakeAudioTranscriber())
+
+    with SessionLocal() as db:
+        job = db.get(ScrapeJob, job_id)
+        video = db.scalar(select(Video))
+        assert job.status == JobStatus.completed_with_errors
+        assert video.scrape_status == "no_transcript"
+        assert video.transcript is None
+        assert "server-side YouTube audio download is disabled" in job.error_message
+
+
+def test_worker_generates_audio_transcript_for_missing_youtube_video(monkeypatch):
+    monkeypatch.setattr(settings, "youtube_audio_download_enabled", True)
+    monkeypatch.setattr(
+        job_processor_module,
+        "YouTubeCaptionClient",
+        lambda languages: FakeMissingYouTubeClient(),
+    )
     with SessionLocal() as db:
         course = Course(
             title="Playlist",
