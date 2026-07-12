@@ -1,4 +1,8 @@
-from app.services.youtube_client import YouTubeCaptionClient
+from app.config import settings
+from app.services.youtube_client import (
+    YouTubeCaptionClient,
+    _youtube_transcript_http_client,
+)
 
 
 class FakeSnippet:
@@ -43,3 +47,22 @@ def test_youtube_client_falls_back_to_any_available_transcript():
             "text": "Fallback transcript text.",
         }
     ]
+
+
+def test_youtube_transcript_http_client_loads_cookie_file(tmp_path):
+    cookie_file = tmp_path / "cookies.txt"
+    cookie_file.write_text(
+        "# Netscape HTTP Cookie File\n"
+        ".youtube.com\tTRUE\t/\tFALSE\t2147483647\tVISITOR_INFO1_LIVE\tabc123\n",
+        encoding="utf-8",
+    )
+    original = settings.yt_dlp_cookies_file
+    settings.yt_dlp_cookies_file = str(cookie_file)
+    try:
+        client = _youtube_transcript_http_client()
+    finally:
+        settings.yt_dlp_cookies_file = original
+
+    assert client is not None
+    cookies = {cookie.name: cookie.value for cookie in client.cookies}
+    assert cookies["VISITOR_INFO1_LIVE"] == "abc123"

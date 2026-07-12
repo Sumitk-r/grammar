@@ -14,7 +14,7 @@ from app.models import (
     Unit,
     Video,
 )
-from app.services.job_processor import process_job
+from app.services.job_processor import process_job, process_local_transcription_queue
 import app.services.job_processor as job_processor_module
 from app.services.audio_transcription import AudioTranscriptionResult
 from app.services.job_processor import (
@@ -123,6 +123,11 @@ class FakeMissingYouTubeClient:
         from app.services.youtube_client import YouTubeCaptionUnavailable
 
         raise YouTubeCaptionUnavailable("captions disabled")
+
+
+class ExplodingYouTubeClient:
+    def fetch(self, video_id):
+        raise AssertionError("YouTube should not be called when transcript is cached")
 
 
 class FakeYouTubePlaylistClient:
@@ -325,7 +330,54 @@ def test_worker_processes_single_youtube_video_job():
         assert len(video.transcript.embeddings) == 1
 
 
-def test_worker_marks_youtube_playlist_video_no_transcript_when_caption_api_fails():
+def test_worker_reuses_cached_single_youtube_transcript():
+    with SessionLocal() as db:
+        course = Course(
+            title="YouTube video abc123",
+            slug="youtube-video-abc123",
+            relative_url="youtube_video:abc123",
+            source_url="https://www.youtube.com/watch?v=abc123",
+        )
+        unit = Unit(course=course, unit_index=1, title="YouTube video")
+        lesson = Lesson(unit=unit, lesson_index=1, title="Transcript")
+        video = Video(
+            lesson=lesson,
+            video_index=1,
+            title="YouTube video abc123",
+            relative_url="youtube_video:abc123",
+            full_url="https://www.youtube.com/watch?v=abc123",
+            youtube_id="abc123",
+            content_kind="YouTubeVideo",
+            scrape_status="completed",
+        )
+        transcript = Transcript(
+            video=video,
+            plain_text="Cached transcript.",
+            language_code="en",
+            source="youtube_captions",
+        )
+        db.add(course)
+        db.add(transcript)
+        db.flush()
+        job = ScrapeJob(
+            submitted_url="https://www.youtube.com/watch?v=abc123",
+            normalized_path="youtube_video:abc123",
+        )
+        db.add(job)
+        db.commit()
+        job_id = job.id
+
+    process_job(job_id, youtube_client=ExplodingYouTubeClient())
+
+    with SessionLocal() as db:
+        job = db.get(ScrapeJob, job_id)
+        video = db.scalar(select(Video))
+        assert job.status == JobStatus.completed
+        assert job.current_step == "Used cached transcript"
+        assert video.transcript.plain_text == "Cached transcript."
+
+
+def test_worker_marks_youtube_playlist_video_for_local_transcription_when_caption_api_fails():
     with SessionLocal() as db:
         job = ScrapeJob(
             submitted_url="https://www.youtube.com/playlist?list=PL123",
@@ -346,7 +398,7 @@ def test_worker_marks_youtube_playlist_video_no_transcript_when_caption_api_fail
         video = db.scalar(select(Video))
 
         assert job.status == JobStatus.completed
-        assert video.scrape_status == "no_transcript"
+        assert video.scrape_status == "needs_local_transcription"
         assert video.transcript is None
         assert db.scalar(select(func.count(TranscriptEmbedding.id))) == 0
 
@@ -512,9 +564,97 @@ def test_worker_skips_audio_download_when_youtube_audio_disabled(monkeypatch):
         job = db.get(ScrapeJob, job_id)
         video = db.scalar(select(Video))
         assert job.status == JobStatus.completed_with_errors
-        assert video.scrape_status == "no_transcript"
+        assert video.scrape_status == "needs_local_transcription"
         assert video.transcript is None
-        assert "server-side YouTube audio download is disabled" in job.error_message
+        assert "waiting for local transcription" in job.error_message
+
+
+def test_admin_generation_marks_local_transcription_when_captions_fail(monkeypatch):
+    monkeypatch.setattr(settings, "youtube_audio_download_enabled", False)
+    monkeypatch.setattr(
+        job_processor_module,
+        "YouTubeCaptionClient",
+        lambda languages: FakeMissingYouTubeClient(),
+    )
+    with SessionLocal() as db:
+        course = Course(
+            title="Playlist",
+            slug="playlist",
+            relative_url="youtube_playlist:PL123",
+            source_url="https://www.youtube.com/playlist?list=PL123",
+        )
+        unit = Unit(course=course, unit_index=1, title="YouTube playlist")
+        lesson = Lesson(unit=unit, lesson_index=1, title="Videos")
+        video = Video(
+            lesson=lesson,
+            video_index=1,
+            title="Missing transcript video",
+            relative_url="youtube:playlist:PL123:video:abc123",
+            full_url="https://www.youtube.com/watch?v=abc123",
+            youtube_id="abc123",
+            content_kind="YouTubeVideo",
+            scrape_status="no_transcript",
+        )
+        db.add(course)
+        db.flush()
+        job = ScrapeJob(
+            submitted_url=video.full_url,
+            normalized_path=audio_transcript_path(video.id),
+            course_id=course.id,
+            total_videos=1,
+        )
+        db.add(job)
+        db.commit()
+        job_id = job.id
+
+    process_job(job_id)
+
+    with SessionLocal() as db:
+        job = db.get(ScrapeJob, job_id)
+        video = db.scalar(select(Video))
+        assert job.status == JobStatus.completed_with_errors
+        assert video.scrape_status == "needs_local_transcription"
+        assert video.transcript is None
+        assert "waiting for local transcription" in job.error_message
+
+
+def test_local_transcription_worker_processes_needed_video():
+    with SessionLocal() as db:
+        course = Course(
+            title="Playlist",
+            slug="playlist",
+            relative_url="youtube_playlist:PL123",
+            source_url="https://www.youtube.com/playlist?list=PL123",
+        )
+        unit = Unit(course=course, unit_index=1, title="YouTube playlist")
+        lesson = Lesson(unit=unit, lesson_index=1, title="Videos")
+        video = Video(
+            lesson=lesson,
+            video_index=1,
+            title="Missing transcript video",
+            relative_url="youtube:playlist:PL123:video:abc123",
+            full_url="https://www.youtube.com/watch?v=abc123",
+            youtube_id="abc123",
+            content_kind="YouTubeVideo",
+            scrape_status="needs_local_transcription",
+        )
+        db.add(course)
+        db.commit()
+
+    result = process_local_transcription_queue(
+        limit=5,
+        transcriber=FakeAudioTranscriber(),
+        sleep_min_seconds=0,
+        sleep_max_seconds=0,
+    )
+
+    assert result["found"] == 1
+    assert result["completed"] == 1
+    with SessionLocal() as db:
+        video = db.scalar(select(Video))
+        assert video.scrape_status == "completed"
+        assert video.transcript.source == "whisper_generated"
+        assert video.transcript.plain_text == "Generated from audio."
 
 
 def test_worker_generates_audio_transcript_for_missing_youtube_video(monkeypatch):

@@ -1,6 +1,7 @@
 import os
 
 os.environ["DATABASE_URL"] = "sqlite://"
+os.environ["AUTO_START_WORKER"] = "false"
 
 import pytest
 from fastapi.testclient import TestClient
@@ -21,4 +22,3 @@ def clean_database():
 def client():
     with TestClient(app) as test_client:
         yield test_client
-

@@ -2,13 +2,18 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from http.cookiejar import MozillaCookieJar
 from html import unescape
-from urllib.request import urlopen
+from pathlib import Path
+from urllib.request import ProxyHandler, build_opener
 
+from requests import Session
 from youtube_transcript_api import YouTubeTranscriptApi
 from yt_dlp import YoutubeDL
 
-from app.services.yt_dlp_options import add_cookiefile
+from app.config import settings
+from app.services.youtube_proxy import youtube_transcript_proxy_config, yt_dlp_proxy_url
+from app.services.yt_dlp_options import add_youtube_network_options
 
 
 class YouTubeCaptionUnavailable(RuntimeError):
@@ -25,7 +30,10 @@ class YouTubeCaptionResult:
 class YouTubeCaptionClient:
     def __init__(self, languages: list[str]):
         self.languages = languages
-        self.api = YouTubeTranscriptApi()
+        self.api = YouTubeTranscriptApi(
+            proxy_config=youtube_transcript_proxy_config(),
+            http_client=_youtube_transcript_http_client(),
+        )
 
     def fetch(self, video_id: str) -> YouTubeCaptionResult:
         errors = []
@@ -84,7 +92,9 @@ class YouTubeCaptionClient:
 
     def _fetch_with_ytdlp(self, video_id: str) -> YouTubeCaptionResult:
         url = f"https://www.youtube.com/watch?v={video_id}"
-        options = add_cookiefile({"quiet": True, "no_warnings": True, "skip_download": True})
+        options = add_youtube_network_options(
+            {"quiet": True, "no_warnings": True, "skip_download": True}
+        )
         with YoutubeDL(options) as ydl:
             info = ydl.extract_info(url, download=False)
 
@@ -116,7 +126,10 @@ class YouTubeCaptionClient:
 
     @staticmethod
     def _fetch_json3_track(url: str, language_code: str) -> YouTubeCaptionResult:
-        with urlopen(url, timeout=20) as response:
+        proxy_url = yt_dlp_proxy_url()
+        proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else {}
+        opener = build_opener(ProxyHandler(proxies))
+        with opener.open(url, timeout=20) as response:
             payload = json.loads(response.read().decode("utf-8"))
 
         segments = []
@@ -149,3 +162,25 @@ class YouTubeCaptionClient:
             segments=segments,
             language_code=language_code,
         )
+
+
+def _youtube_transcript_http_client() -> Session:
+    session = Session()
+    session.trust_env = False
+
+    cookiefile = (settings.yt_dlp_cookies_file or "").strip()
+    if not cookiefile:
+        return session
+
+    path = Path(cookiefile).expanduser()
+    if not path.exists():
+        return session
+
+    jar = MozillaCookieJar(str(path))
+    try:
+        jar.load(ignore_discard=True, ignore_expires=True)
+    except Exception:
+        return session
+
+    session.cookies = jar
+    return session

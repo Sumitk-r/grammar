@@ -220,6 +220,7 @@ function escapeHtml(value) {
 }
 function sourceLabel(source) {
   if (source === "youtube_captions") return "YouTube transcript";
+  if (source === "gemini_generated") return "Generated transcript";
   if (source === "whisper_generated") return "Generated transcript";
   if (source === "csv_import") return "Imported transcript";
   if (source === "khan_subtitles") return "Khan subtitles";

@@ -6,6 +6,7 @@ from sqlalchemy.orm import selectinload
 from app.database import SessionLocal, create_tables
 from app.importer import import_transcript_csv
 from app.models import Transcript
+from app.services.job_processor import process_local_transcription_queue
 from app.services.local_youtube_transcriber import (
     LocalYouTubeTranscriptError,
     LocalYouTubePlaylistTranscriptExporter,
@@ -13,6 +14,8 @@ from app.services.local_youtube_transcriber import (
     youtube_playlist_id_from_url,
 )
 from app.services.youtube_backfill import backfill_missing_youtube_captions
+from app.services.youtube_client import YouTubeCaptionClient, YouTubeCaptionUnavailable
+from app.services.youtube_proxy import configured_proxy_urls, webshare_proxy_url
 from app.worker import run_worker
 
 
@@ -53,6 +56,16 @@ def repair_timestamps() -> tuple[int, int]:
     return repaired_transcripts, repaired_segments
 
 
+def _youtube_languages_from_settings() -> list[str]:
+    from app.config import settings
+
+    return [
+        language.strip()
+        for language in settings.youtube_languages.split(",")
+        if language.strip()
+    ]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Khan transcript application tools")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -67,6 +80,7 @@ def main() -> None:
         default="https://www.khanacademy.org/humanities/grammar",
     )
     subparsers.add_parser("worker-once", help="Process queued jobs and exit when idle")
+    subparsers.add_parser("migrate", help="Create or update database tables")
     subparsers.add_parser(
         "repair-timestamps",
         help="Convert previously stored Khan subtitle milliseconds to seconds",
@@ -77,6 +91,13 @@ def main() -> None:
     )
     backfill_parser.add_argument("course_id")
     backfill_parser.add_argument("--limit", type=int)
+    local_worker_parser = subparsers.add_parser(
+        "local-transcription-worker",
+        help="Process videos marked needs_local_transcription using this machine",
+    )
+    local_worker_parser.add_argument("--limit", type=int, default=5)
+    local_worker_parser.add_argument("--sleep-min", type=float, default=30)
+    local_worker_parser.add_argument("--sleep-max", type=float, default=40)
     youtube_local_parser = subparsers.add_parser(
         "youtube-local",
         help="Export one YouTube video transcript locally to txt/json/srt",
@@ -117,9 +138,19 @@ def main() -> None:
         default=None,
         help="Comma-separated caption languages, for example en,en-IN,hi",
     )
+    youtube_test_parser = subparsers.add_parser(
+        "youtube-test",
+        help="Test YouTube caption fetching with current local .env settings",
+    )
+    youtube_test_parser.add_argument("url")
+    youtube_test_parser.add_argument(
+        "--languages",
+        default=None,
+        help="Comma-separated caption languages, for example en,en-IN,hi",
+    )
 
     args = parser.parse_args()
-    if args.command not in {"youtube-local", "youtube-playlist-local"}:
+    if args.command not in {"youtube-local", "youtube-playlist-local", "youtube-test"}:
         create_tables()
 
     if args.command == "import-csv":
@@ -131,6 +162,8 @@ def main() -> None:
                 course_url=args.course_url,
             )
         print(f"Imported {count} transcripts into course {course.id}")
+    elif args.command == "migrate":
+        print("Database schema is ready.")
     elif args.command == "worker-once":
         run_worker(once=True)
     elif args.command == "repair-timestamps":
@@ -143,11 +176,29 @@ def main() -> None:
             f"{result['unavailable']} unavailable; "
             f"{result['skipped']} skipped"
         )
+    elif args.command == "local-transcription-worker":
+        result = process_local_transcription_queue(
+            limit=args.limit,
+            sleep_min_seconds=args.sleep_min,
+            sleep_max_seconds=args.sleep_max,
+        )
+        print(
+            "Local transcription queue: "
+            f"{result['completed']} completed, "
+            f"{result['failed']} failed, "
+            f"{result['skipped']} skipped "
+            f"from {result['found']} found"
+        )
+        for item in result["results"]:
+            line = f"- {item['status']}: {item['title']} ({item['youtube_id']})"
+            if item.get("error"):
+                line += f" - {item['error']}"
+            print(line)
     elif args.command == "youtube-local":
         languages = (
             [language.strip() for language in args.languages.split(",") if language.strip()]
             if args.languages
-            else None
+            else _youtube_languages_from_settings()
         )
         result = LocalYouTubeTranscriptExporter(languages=languages).export(
             args.url,
@@ -184,6 +235,37 @@ def main() -> None:
         print(f"Processed: {result.processed}")
         print(f"Failed: {result.failed}")
         print(f"Manifest: {result.manifest_path}")
+    elif args.command == "youtube-test":
+        languages = (
+            [language.strip() for language in args.languages.split(",") if language.strip()]
+            if args.languages
+            else _youtube_languages_from_settings()
+        )
+        try:
+            from app.services.local_youtube_transcriber import youtube_video_id_from_url
+
+            video_id = youtube_video_id_from_url(args.url)
+        except LocalYouTubeTranscriptError as exc:
+            raise SystemExit(f"Error: {exc}") from exc
+
+        proxy_count = len(configured_proxy_urls())
+        if proxy_count:
+            print(f"Proxy mode: generic list ({proxy_count} configured)")
+        elif webshare_proxy_url():
+            print("Proxy mode: Webshare rotating")
+        else:
+            print("Proxy mode: none")
+
+        try:
+            result = YouTubeCaptionClient(languages).fetch(video_id)
+        except YouTubeCaptionUnavailable as exc:
+            raise SystemExit(f"Caption test failed: {exc}") from exc
+
+        print("Caption test passed")
+        print(f"Language: {result.language_code}")
+        print(f"Segments: {len(result.segments)}")
+        print(f"Characters: {len(result.plain_text)}")
+        print(f"Preview: {result.plain_text[:300]}")
 
 
 if __name__ == "__main__":

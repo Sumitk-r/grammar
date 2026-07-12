@@ -8,15 +8,12 @@ if (-not (Test-Path $python)) {
 }
 
 Write-Host "Starting Aveti API on http://127.0.0.1:8000"
+$env:AUTO_START_WORKER = "true"
 Start-Process -FilePath $python `
     -ArgumentList @("-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8000") `
-    -WorkingDirectory $projectRoot
-
-Write-Host "Starting Aveti worker for scraping and transcript jobs"
-Start-Process -FilePath $python `
-    -ArgumentList @("-m", "app.worker") `
-    -WorkingDirectory $projectRoot
+    -WorkingDirectory $projectRoot `
+    -WindowStyle Hidden
 
 Write-Host ""
-Write-Host "Both processes were started. Keep the worker running while scraping or generating transcripts."
+Write-Host "API started with the local worker enabled. Jobs will be picked up automatically."
 Write-Host "Open http://127.0.0.1:8000/"

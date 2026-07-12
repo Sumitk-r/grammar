@@ -25,6 +25,8 @@
         Transcript -
         {% if video.transcript.source == "youtube_captions" %}
           YouTube transcript
+        {% elif video.transcript.source == "gemini_generated" %}
+          Generated transcript
         {% elif video.transcript.source == "whisper_generated" %}
           Generated transcript
         {% elif video.transcript.source == "csv_import" %}
@@ -44,6 +46,8 @@
     <p>
       {% if video.scrape_error %}
         {{ video.scrape_error }}
+      {% elif video.scrape_status == "needs_local_transcription" %}
+        This video is waiting for local transcription. An admin can run the local worker from a laptop to generate and save the transcript.
       {% elif video.youtube_id %}
         YouTube did not return a transcript for this video yet.
       {% else %}No transcript is available because Khan Academy did not provide subtitles for this lecture, and no YouTube video ID was found.

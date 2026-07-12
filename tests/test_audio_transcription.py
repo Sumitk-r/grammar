@@ -5,6 +5,8 @@ import pytest
 from app.services.audio_transcription import (
     AudioTranscriptionUnavailable,
     FasterWhisperTranscriber,
+    YOUTUBE_BOT_CHECK_MESSAGE,
+    youtube_blocked_media_access,
 )
 
 
@@ -71,3 +73,39 @@ def test_transcriber_accepts_quality_options():
     assert transcriber.beam_size == 7
     assert transcriber.language == "hi"
     assert transcriber.vad_filter is False
+
+
+def test_youtube_bot_check_error_is_detected():
+    assert youtube_blocked_media_access(
+        "ERROR: [youtube] abc123: Sign in to confirm you're not a bot."
+    )
+
+
+def test_download_audio_hides_raw_bot_error(monkeypatch, tmp_path):
+    class FakeYoutubeDL:
+        def __init__(self, options):
+            self.options = options
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, traceback):
+            return False
+
+        def extract_info(self, video_url, download=False):
+            raise RuntimeError(
+                "ERROR: [youtube] abc123: Sign in to confirm you're not a bot."
+            )
+
+    monkeypatch.setattr(
+        "app.services.audio_transcription.YoutubeDL",
+        FakeYoutubeDL,
+    )
+
+    with pytest.raises(AudioTranscriptionUnavailable) as exc:
+        FasterWhisperTranscriber()._download_audio(
+            "https://www.youtube.com/watch?v=abc123",
+            tmp_path,
+        )
+
+    assert str(exc.value) == YOUTUBE_BOT_CHECK_MESSAGE

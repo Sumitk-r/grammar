@@ -10,7 +10,7 @@ from typing import Any
 from yt_dlp import YoutubeDL
 
 from app.config import settings
-from app.services.yt_dlp_options import add_cookiefile
+from app.services.yt_dlp_options import add_youtube_network_options
 
 
 class AudioTranscriptionUnavailable(RuntimeError):
@@ -33,6 +33,18 @@ YOUTUBE_PLAYER_CLIENT_STRATEGIES = (
     ("ios",),
     ("web",),
 )
+YOUTUBE_BOT_CHECK_MESSAGE = (
+    "YouTube blocked media access from the transcription server. "
+    "The transcript could not be generated for this video."
+)
+
+
+def youtube_blocked_media_access(error_text: str) -> bool:
+    normalized = error_text.lower()
+    return (
+        "sign in to confirm" in normalized
+        and "not a bot" in normalized
+    ) or "confirm you're not a bot" in normalized
 
 
 class FasterWhisperTranscriber:
@@ -223,7 +235,12 @@ class FasterWhisperTranscriber:
             with YoutubeDL(probe_options) as ydl:
                 info = ydl.extract_info(video_url, download=False)
         except Exception as exc:
-            raise AudioTranscriptionUnavailable(f"Unable to inspect source audio: {exc}") from exc
+            error_text = str(exc)
+            if youtube_blocked_media_access(error_text):
+                raise AudioTranscriptionUnavailable(YOUTUBE_BOT_CHECK_MESSAGE) from exc
+            raise AudioTranscriptionUnavailable(
+                "Unable to inspect source audio."
+            ) from exc
 
         duration = info.get("duration")
         if (
@@ -257,6 +274,8 @@ class FasterWhisperTranscriber:
                 return max(audio_files, key=lambda path: path.stat().st_mtime)
 
         error_text = "; ".join(errors) if errors else "no audio file was created"
+        if youtube_blocked_media_access(error_text):
+            raise AudioTranscriptionUnavailable(YOUTUBE_BOT_CHECK_MESSAGE)
         hint = ""
         if "403" in error_text or "Forbidden" in error_text:
             hint = " Update yt-dlp and retry; YouTube may have blocked an older extractor route."
@@ -296,4 +315,4 @@ class FasterWhisperTranscriber:
                     "player_client": list(player_clients),
                 }
             }
-        return add_cookiefile(options)
+        return add_youtube_network_options(options)

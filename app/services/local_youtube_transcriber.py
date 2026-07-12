@@ -16,7 +16,7 @@ from app.config import settings
 from app.services.audio_transcription import FasterWhisperTranscriber
 from app.services.youtube_client import YouTubeCaptionClient, YouTubeCaptionUnavailable
 from app.services.youtube_playlist_client import YouTubePlaylistClient
-from app.services.yt_dlp_options import add_cookiefile
+from app.services.yt_dlp_options import add_youtube_network_options
 
 
 class LocalYouTubeTranscriptError(RuntimeError):
@@ -180,7 +180,7 @@ class LocalYouTubeTranscriptExporter:
         )
 
     def _video_metadata(self, source_url: str, video_id: str) -> dict[str, Any]:
-        options = add_cookiefile(
+        options = add_youtube_network_options(
             {
                 "quiet": True,
                 "no_warnings": True,
@@ -203,7 +203,7 @@ class LocalYouTubeTranscriptExporter:
 
     def _download_video(self, source_url: str, output_path: Path, title: str) -> Path:
         base_name = safe_filename(title)
-        options = add_cookiefile(
+        options = add_youtube_network_options(
             {
                 "format": "bv*+ba/best",
                 "merge_output_format": "mp4",

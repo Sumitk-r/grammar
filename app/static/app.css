@@ -257,6 +257,7 @@ tr:last-child td { border-bottom: 0; }
 .badge-running { background: #deebf4; color: #29668a; }
 .badge-completed { background: var(--mint); color: var(--green-dark); }
 .badge-completed_with_errors, .badge-no_transcript { background: #f7e8cd; color: #8b591f; }
+.badge-needs_local_transcription, .badge-local_transcribing { background: #fff0cf; color: #875414; }
 .badge-failed, .badge-cancelled { background: #f5dedc; color: var(--red); }
 
 .page-shell { max-width: 1200px; margin: auto; padding: 55px 5vw 100px; }
@@ -333,8 +334,10 @@ tr:last-child td { border-bottom: 0; }
 }
 .source-khan { background: var(--mint); color: var(--green-dark); }
 .source-youtube { background: #f5dedc; color: #a3312c; }
+.source-generated { background: #e8e2f8; color: #533a90; }
 .source-whisper { background: #fff0cf; color: #875414; }
 .source-import { background: #e4e7f3; color: #455181; }
+.source-local-needed { background: #fff0cf; color: #875414; }
 .source-none { background: #ebe9e2; color: var(--muted); }
 
 .transcript-page { max-width: 1100px; }

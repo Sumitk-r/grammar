@@ -49,6 +49,8 @@ from app.services.youtube_playlist_client import (
 logger = logging.getLogger(__name__)
 AUDIO_TRANSCRIPT_PREFIX = "audio_transcript:"
 UPLOADED_AUDIO_TRANSCRIPT_PREFIX = "uploaded_audio_transcript:"
+NEEDS_LOCAL_TRANSCRIPTION_STATUS = "needs_local_transcription"
+LOCAL_TRANSCRIBING_STATUS = "local_transcribing"
 
 
 def now() -> datetime:
@@ -209,6 +211,22 @@ def _youtube_languages() -> list[str]:
         for language in settings.youtube_languages.split(",")
         if language.strip()
     ]
+
+
+def _mark_needs_local_transcription(video: Video, reason: str) -> None:
+    video.scrape_status = NEEDS_LOCAL_TRANSCRIPTION_STATUS
+    video.scrape_error = reason
+
+
+def _caption_unavailable_reason() -> str:
+    return "YouTube captions were unavailable. Waiting for local transcription."
+
+
+def _local_transcription_waiting_message() -> str:
+    return (
+        "This video is waiting for local transcription. Run the local transcription "
+        "worker from a laptop to generate and save the transcript."
+    )
 
 
 def audio_transcript_path(video_id: str) -> str:
@@ -433,6 +451,18 @@ def _process_youtube_video_job(
     add_event(db, job, f"Processing YouTube video {video_id}")
     db.commit()
 
+    if video.transcript is not None:
+        video.scrape_status = "completed"
+        video.scrape_error = None
+        job.processed_videos = 1
+        job.progress_percent = 100
+        job.finished_at = now()
+        job.status = JobStatus.completed
+        job.current_step = "Used cached transcript"
+        add_event(db, job, "Used cached transcript from database")
+        db.commit()
+        return
+
     try:
         youtube_transcript = youtube_client.fetch(video_id)
         _replace_transcript(
@@ -448,10 +478,17 @@ def _process_youtube_video_job(
         job.processed_videos = 1
         add_event(db, job, "Stored YouTube transcript")
     except YouTubeCaptionUnavailable as exc:
-        video.scrape_status = "no_transcript"
-        video.scrape_error = f"YouTube captions unavailable: {exc}"
+        _mark_needs_local_transcription(
+            video,
+            _caption_unavailable_reason(),
+        )
+        add_event(
+            db,
+            job,
+            "No captions found; video queued for local transcription",
+            "warning",
+        )
         job.processed_videos = 1
-        add_event(db, job, "No transcript was available for this YouTube video", "warning")
 
     job.progress_percent = 100
     job.finished_at = now()
@@ -470,7 +507,6 @@ def _process_youtube_playlist_job(
     if youtube_client is None:
         youtube_client = YouTubeCaptionClient(_youtube_languages())
     youtube_playlist_client = youtube_playlist_client or YouTubePlaylistClient()
-    transcriber = transcriber or FasterWhisperTranscriber()
 
     job = db.get(ScrapeJob, job_id)
     playlist_id = youtube_playlist_id_from_path(job.normalized_path)
@@ -511,6 +547,16 @@ def _process_youtube_playlist_job(
                 playlist.playlist_id,
                 playlist_video,
             )
+            if video.transcript is not None:
+                video.scrape_status = "completed"
+                video.scrape_error = None
+                add_event(db, job, f"Used cached transcript for {playlist_video.title}")
+                job.processed_videos += 1
+                attempted = job.processed_videos + job.failed_videos
+                job.progress_percent = round((attempted / job.total_videos) * 100)
+                db.commit()
+                continue
+
             try:
                 youtube_transcript = youtube_client.fetch(playlist_video.video_id)
                 _replace_transcript(
@@ -531,6 +577,7 @@ def _process_youtube_playlist_job(
                     and settings.youtube_audio_download_enabled
                 ):
                     try:
+                        transcriber = transcriber or FasterWhisperTranscriber()
                         job.current_step = f"Generating audio transcript for {playlist_video.title}"
                         db.commit()
                         generated = transcriber.transcribe_video(playlist_video.full_url)
@@ -550,27 +597,28 @@ def _process_youtube_playlist_job(
                             f"Generated audio transcript for {playlist_video.title}",
                         )
                     except Exception as audio_exc:
-                        video.scrape_status = "no_transcript"
-                        video.scrape_error = (
-                            "YouTube captions unavailable and audio fallback failed: "
-                            f"{audio_exc}"
+                        _mark_needs_local_transcription(
+                            video,
+                            (
+                                "Audio fallback could not generate a transcript. "
+                                "Waiting for local transcription."
+                            ),
                         )
                         add_event(
                             db,
                             job,
-                            f"Audio fallback failed for {playlist_video.title}: {audio_exc}",
+                            (
+                                f"Audio fallback failed for {playlist_video.title}; "
+                                "queued for local transcription"
+                            ),
                             "warning",
                         )
                 else:
-                    video.scrape_status = "no_transcript"
-                    video.scrape_error = (
-                        f"YouTube captions unavailable: {exc}. "
-                        "Audio fallback is disabled on this server."
-                    )
+                    _mark_needs_local_transcription(video, _caption_unavailable_reason())
                     add_event(
                         db,
                         job,
-                        "Audio fallback skipped because YOUTUBE_AUDIO_DOWNLOAD_ENABLED=false",
+                        "Queued missing-caption video for local transcription",
                         "warning",
                     )
             job.processed_videos += 1
@@ -642,8 +690,6 @@ def _process_audio_transcript_job(
     job_id: str,
     transcriber: FasterWhisperTranscriber | None = None,
 ) -> None:
-    transcriber = transcriber or FasterWhisperTranscriber()
-
     def update_progress(step: str, progress_percent: int) -> None:
         progress_job = db.get(ScrapeJob, job_id)
         if progress_job is None or progress_job.status != JobStatus.running:
@@ -664,8 +710,8 @@ def _process_audio_transcript_job(
     unit = video.lesson.unit
     job.course_id = unit.course_id
     job.total_videos = 1
-    job.current_step = "Generating transcript from audio"
-    add_event(db, job, f"Audio transcription started for {video.title}")
+    job.current_step = "Trying transcript fallbacks"
+    add_event(db, job, f"Transcript generation started for {video.title}")
 
     if video.transcript is not None:
         job.processed_videos = 1
@@ -687,21 +733,12 @@ def _process_audio_transcript_job(
     try:
         youtube_transcript = YouTubeCaptionClient(_youtube_languages()).fetch(video.youtube_id)
     except YouTubeCaptionUnavailable as caption_exc:
-        add_event(
-            db,
-            job,
-            f"YouTube captions unavailable before audio fallback: {caption_exc}",
-            "warning",
-        )
+        add_event(db, job, _caption_unavailable_reason(), "warning")
         if not settings.youtube_audio_download_enabled:
-            message = (
-                "No YouTube captions were available, and server-side YouTube audio "
-                "download is disabled because VM IPs are often blocked by YouTube."
-            )
+            message = _local_transcription_waiting_message()
             job = db.get(ScrapeJob, job_id)
             video = db.get(Video, video_id)
-            video.scrape_status = "no_transcript"
-            video.scrape_error = message
+            _mark_needs_local_transcription(video, message)
             job.processed_videos = 1
             job.progress_percent = 100
             job.status = JobStatus.completed_with_errors
@@ -734,6 +771,7 @@ def _process_audio_transcript_job(
         return
 
     try:
+        transcriber = transcriber or FasterWhisperTranscriber()
         result = transcriber.transcribe_video(
             f"https://www.youtube.com/watch?v={video.youtube_id}",
             progress_callback=update_progress,
@@ -864,6 +902,109 @@ def _process_uploaded_audio_transcript_job(
         logger.warning("Could not remove uploaded audio file %s: %s", upload_path, exc)
 
 
+def process_local_transcription_queue(
+    limit: int = 5,
+    transcriber: FasterWhisperTranscriber | None = None,
+    sleep_min_seconds: float = 30,
+    sleep_max_seconds: float = 40,
+) -> dict[str, Any]:
+    if limit < 1:
+        raise ValueError("Limit must be at least 1.")
+    transcriber = transcriber or FasterWhisperTranscriber()
+    wait_min = min(sleep_min_seconds, sleep_max_seconds)
+    wait_max = max(sleep_min_seconds, sleep_max_seconds)
+    completed = 0
+    failed = 0
+    skipped = 0
+    results: list[dict[str, Any]] = []
+
+    db = SessionLocal()
+    try:
+        videos = db.scalars(
+            select(Video)
+            .where(
+                Video.scrape_status == NEEDS_LOCAL_TRANSCRIPTION_STATUS,
+                Video.youtube_id.is_not(None),
+            )
+            .order_by(Video.updated_at, Video.created_at)
+            .limit(limit)
+        ).all()
+
+        for index, video in enumerate(videos, 1):
+            if video.transcript is not None:
+                video.scrape_status = "completed"
+                video.scrape_error = None
+                skipped += 1
+                results.append(
+                    {
+                        "video_id": video.id,
+                        "youtube_id": video.youtube_id,
+                        "title": video.title,
+                        "status": "skipped",
+                        "reason": "Transcript already exists.",
+                    }
+                )
+                db.commit()
+                continue
+
+            video.scrape_status = LOCAL_TRANSCRIBING_STATUS
+            video.scrape_error = None
+            db.commit()
+
+            try:
+                generated = transcriber.transcribe_video(video.full_url)
+                _replace_transcript(
+                    db,
+                    video,
+                    generated.plain_text,
+                    generated.segments,
+                    source="whisper_generated",
+                    language_code=generated.language_code,
+                )
+                video.scrape_status = "completed"
+                video.scrape_error = None
+                completed += 1
+                results.append(
+                    {
+                        "video_id": video.id,
+                        "youtube_id": video.youtube_id,
+                        "title": video.title,
+                        "status": "completed",
+                    }
+                )
+            except Exception as exc:
+                _mark_needs_local_transcription(
+                    video,
+                    f"Local transcription failed: {exc}",
+                )
+                failed += 1
+                results.append(
+                    {
+                        "video_id": video.id,
+                        "youtube_id": video.youtube_id,
+                        "title": video.title,
+                        "status": "failed",
+                        "error": str(exc),
+                    }
+                )
+            db.commit()
+
+            if index < len(videos):
+                wait_seconds = random.uniform(wait_min, wait_max)
+                if wait_seconds:
+                    time.sleep(wait_seconds)
+
+        return {
+            "found": len(videos),
+            "completed": completed,
+            "failed": failed,
+            "skipped": skipped,
+            "results": results,
+        }
+    finally:
+        db.close()
+
+
 def process_job(
     job_id: str,
     client: KhanClient | None = None,
@@ -971,8 +1112,7 @@ def process_job(
                             f"Used YouTube captions for {candidate.title}",
                         )
                     except YouTubeCaptionUnavailable as exc:
-                        video.scrape_status = "no_transcript"
-                        video.scrape_error = f"YouTube captions unavailable: {exc}"
+                        _mark_needs_local_transcription(video, _caption_unavailable_reason())
                 else:
                     video.scrape_status = "no_transcript"
                     video.scrape_error = None
